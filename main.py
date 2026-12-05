@@ -1,35 +1,37 @@
-"""Rank the next Roblox breakout from one snapshot.
+"""Spot the next Roblox breakout from a single snapshot.
 
-The snapshot is a JSON object with a list of game records.  For every game
-under 25,000 total visits this program projects how many visits it will have
-30 days later, and writes the up-to-ten games whose projection reaches
-100,000 visits, likeliest first.
+Each snapshot is a JSON object holding a list of game records. For every
+game sitting below 25,000 total visits, this program works out how many
+visits it should have 30 days from now, and prints the names of the ones
+expected to cross 100,000 visits, most likely first, no more than ten.
 
-The projection has three ingredients:
+The forecast is built from three separate judgements about a game:
 
-* A *floor level*: the lowest of the game's last three daily counts.  One
-  big day is usually a spike that fades, so the floor -- not the average --
-  is the level the forecast grows from.  A launch only a few days old uses
-  the lowest day it actually has.
-* A *durable rate*: the median of every pairwise log-slope between days
-  that had visits (a Theil-Sen slope).  Taking the median over all pairs
-  keeps one spike day, or one dead day, from steering the rate the way a
-  least-squares line would let it.  The rate is capped at +20% a day and
-  floored at -5% a day.
-* A *runway*: the number of days the growth keeps compounding, set by how
-  much the game is liked -- its favorites share and its average session
-  length.  After the runway the daily level is held flat for the rest of
-  the 30 days.
+* How busy it really is day to day. A single huge day is usually a
+  fluke that fades, so the forecast starts from the quietest of the last
+  three days instead of the average. A game that launched only days ago
+  has no three-day history, so it starts from the quietest day it has.
+* How fast it is durably growing. The growth rate is the middle value
+  of the log-slope between every pair of days that saw any visits at
+  all -- a Theil-Sen estimate. Because it is a median over pairs, one
+  viral day or one dead day cannot drag the rate around the way a
+  fitted line would. The rate is never credited above +20% a day and
+  never below -5% a day.
+* How long the growth lasts. Growth compounds only for a window whose
+  length depends on staying power: the share of visits that turned
+  into favorites and the average session length. After that window the
+  daily level is frozen for the rest of the 30 days.
 
-There is one week-level guard.  Some weeks nothing breaks out at all, and
-there any pick scores zero.  A week counts as dead when the platform as a
-whole is flat (the last seven days total under 1.08x the seven before them)
-and the middle eligible game is shrinking (its durable rate under -1% a
-day).  On a dead week the answer is the empty list.
+One more check happens at the level of the whole week. Some weeks
+simply produce no breakout, and guessing in such a week scores nothing.
+A week is treated as dead when the platform overall is flat -- the
+latest seven days totalling less than 1.08 times the seven before them
+-- and the typical eligible game is shrinking by more than 1% a day.
+On a dead week the answer is an empty list.
 
-Everything is deterministic: no randomness, no clock, no network.  A tied
-projection goes to the higher floor level, and the game id breaks whatever
-tie is left, so two runs of the same snapshot write the same bytes.
+Nothing here is random, clock-driven or networked, and ties are broken
+first by the higher starting level and then by game id, so the same
+snapshot always produces the same output bytes.
 """
 
 import json
@@ -37,181 +39,195 @@ import math
 import os
 import sys
 
-# The brief's own numbers: a breakout is 100,000 visits, only games under
-# 25,000 may be picked, the horizon is 30 days, the list holds at most 10.
-TARGET_VISITS = 100_000
-ELIGIBLE_BELOW = 25_000
-HORIZON_DAYS = 30
-MAX_RANKED = 10
+# A breakout means reaching this many visits; only games below this many
+# visits can be picked; the forecast looks this many days ahead; the
+# answer lists at most this many games.
+BREAKOUT_AT = 100_000
+PICK_BELOW = 25_000
+LOOKAHEAD_DAYS = 30
+LIST_AT_MOST = 10
 
-# The daily rate a game is ever credited with, in either direction.
-RATE_FLOOR = -0.05
-RATE_CAP = 0.20
+# No game is ever credited with growing faster than this per day, or
+# shrinking faster than this per day.
+FASTEST_GROWTH = 0.20
+FASTEST_SHRINK = -0.05
 
-# The runway, in days: 14 days to start, plus 40 days for each point of
-# favorites share above 3%, plus 0.4 days for each minute of session length
-# above 10 minutes, clamped to the range 5..30.
-RUNWAY_START = 14.0
-RUNWAY_PER_FAVORITE = 40.0
-FAVORITE_BASE = 0.03
-RUNWAY_PER_SESSION_MIN = 0.4
-SESSION_BASE = 10.0
-RUNWAY_MIN = 5.0
-RUNWAY_MAX = 30.0
+# The growth window, in days: it opens at 14 days, gains 40 days for
+# each point of favorites share above 3%, and 0.4 days for each minute
+# of session length above 10 minutes, and is always kept between 5 and
+# 30 days.
+WINDOW_OPEN = 14.0
+WINDOW_PER_FAVORITE = 40.0
+FAVORITE_REFERENCE = 0.03
+WINDOW_PER_SESSION_MINUTE = 0.4
+SESSION_REFERENCE = 10.0
+WINDOW_SHORTEST = 5.0
+WINDOW_LONGEST = 30.0
 
-# The dead-week guard: platform drift below this, together with a median
-# eligible rate below this, means nothing is likely to break out.
-DEAD_DRIFT = 1.08
-DEAD_MEDIAN_RATE = -0.010
-
-
-def middle(numbers):
-    """The median of a non-empty list of numbers."""
-    ordered = sorted(numbers)
-    n = len(ordered)
-    half = n // 2
-    if n % 2:
-        return float(ordered[half])
-    return (ordered[half - 1] + ordered[half]) / 2.0
+# The dead-week test: platform growth below this factor, together with a
+# typical eligible growth rate below this per day, means an empty answer.
+DEAD_WEEK_DRIFT = 1.08
+DEAD_WEEK_TYPICAL_RATE = -0.010
 
 
-def durable_rate(daily):
-    """Median pairwise log-slope of the days that had visits.
+def median_of(values):
+    """Middle value of a non-empty list, averaging the middle two if even."""
+    ranked = sorted(values)
+    count = len(ranked)
+    middle = count // 2
+    if count % 2:
+        return float(ranked[middle])
+    return (ranked[middle - 1] + ranked[middle]) / 2.0
 
-    Every pair of days with visits gives one estimate of the daily growth;
-    the median of those estimates is the game's durable rate.  Days with
-    zero visits carry no slope and are left out; fewer than three days with
-    visits means no rate can be read, so the rate is zero.
+
+def steady_growth(daily):
+    """The game's durable daily growth rate from its visit history.
+
+    Every pair of days that had visits yields one estimate: the log
+    change between them divided by the days between them. The median
+    of all those estimates is the rate. Days with no visits give no
+    estimate and are skipped; with fewer than three visited days there
+    is nothing solid to read, so the rate is zero.
     """
-    live = [i for i, count in enumerate(daily) if count > 0]
-    if len(live) < 3:
+    visited = [day for day, count in enumerate(daily) if count > 0]
+    if len(visited) < 3:
         return 0.0
-    slopes = []
-    for a in range(len(live)):
-        for b in range(a + 1, len(live)):
-            earlier = live[a]
-            later = live[b]
-            slopes.append(
-                (math.log(daily[later]) - math.log(daily[earlier]))
-                / (later - earlier)
+    estimates = []
+    for first in range(len(visited)):
+        for second in range(first + 1, len(visited)):
+            start_day = visited[first]
+            end_day = visited[second]
+            estimates.append(
+                (math.log(daily[end_day]) - math.log(daily[start_day]))
+                / (end_day - start_day)
             )
-    return middle(slopes)
+    return median_of(estimates)
 
 
-def floor_level(game):
+def starting_level(record):
     """The daily level the forecast grows from.
 
-    The lowest of the last three daily counts when all three had visits.
-    A very young launch -- released within four days, or with three or
-    fewer days that had visits at all -- falls back to the lowest recent
-    day it actually has.  Anything else with a dead recent day has no
-    floor to grow from and forecasts zero.
+    Normally the lowest of the last three daily counts, which needs
+    all three of those days to have had visits. A fresh launch --
+    released within the last four days, or with three or fewer visited
+    days in total -- instead uses the lowest visited day among its last
+    three. Any other game with a dead day in its last three has no
+    level to grow from and starts at zero.
     """
-    daily = game["daily_visits"]
-    tail = daily[-3:]
-    live_tail = [count for count in tail if count > 0]
-    if len(live_tail) >= 3:
-        return float(min(tail))
-    live_all = [count for count in daily if count > 0]
-    fresh = game.get("days_since_release", 99) <= 4 or len(live_all) <= 3
-    if live_tail and fresh:
-        return float(min(live_tail))
+    daily = record["daily_visits"]
+    if not daily:
+        # A record with no visit history at all has no level to grow
+        # from, however fresh it claims to be.
+        return 0.0
+    recent = daily[-3:]
+    recent_live = [count for count in recent if count > 0]
+    if len(recent_live) >= 3:
+        return float(min(recent))
+    visited_total = [count for count in daily if count > 0]
+    fresh_launch = (
+        record.get("days_since_release", 99) <= 4 or len(visited_total) <= 3
+    )
+    if recent_live and fresh_launch:
+        return float(min(recent_live))
     return 0.0
 
 
-def runway_days(game):
+def growth_window(record):
     """How many days the game's growth keeps compounding.
 
-    Set by staying power: the share of visits that became favorites and
-    the average session length.  A game nobody favorites and nobody stays
-    in stalls after a few days; a well-liked, long-played game keeps
-    climbing for up to a month.
+    Staying power decides it: the fraction of visits that became
+    favorites, and the average session length. A game nobody favorites
+    and nobody stays in stops climbing after a few days; one that
+    players love and linger in can keep climbing for up to a month.
 
-    The inputs are clamped to what they can mean: a favorites share
+    The inputs are kept inside what they can mean -- a favorites share
     outside 0..1 or a negative session length can only come from a
-    malformed record, and neither may stretch or shrink the runway
-    past what real staying power allows.
+    broken record, and neither is allowed to stretch or shrink the
+    window past what real staying power would give.
     """
-    total = max(1, game["visits"])
-    liked = game.get("favorites", 0) / total
-    liked = max(0.0, min(1.0, liked))
-    session = max(0.0, game.get("avg_session_min", 0.0))
-    days = (
-        RUNWAY_START
-        + RUNWAY_PER_FAVORITE * (liked - FAVORITE_BASE)
-        + RUNWAY_PER_SESSION_MIN * (session - SESSION_BASE)
+    visits = max(1, record["visits"])
+    favorite_share = record.get("favorites", 0) / visits
+    favorite_share = max(0.0, min(1.0, favorite_share))
+    session = max(0.0, record.get("avg_session_min", 0.0))
+    window = (
+        WINDOW_OPEN
+        + WINDOW_PER_FAVORITE * (favorite_share - FAVORITE_REFERENCE)
+        + WINDOW_PER_SESSION_MINUTE * (session - SESSION_REFERENCE)
     )
-    return max(RUNWAY_MIN, min(RUNWAY_MAX, days))
+    return max(WINDOW_SHORTEST, min(WINDOW_LONGEST, window))
 
 
-def forecast_total(game):
-    """Projected total visits 30 days after the snapshot.
+def projected_visits(record):
+    """Total visits the game is expected to have 30 days from now.
 
-    The floor level compounds at the durable rate for the runway, then
-    stays flat for the remaining days; the sum of the next 30 days is
-    added to the visits the game already has.
+    The starting level compounds at the durable rate, clipped to its
+    allowed range, for the growth window, then stays flat for the days
+    that remain; the visits over the next 30 days are added to the
+    visits the game already has.
     """
-    level = floor_level(game)
+    level = starting_level(record)
     if level <= 0:
         return 0.0
-    rate = durable_rate(game["daily_visits"])
-    rate = max(RATE_FLOOR, min(RATE_CAP, rate))
-    runway = runway_days(game)
-    today = level
-    ahead = 0.0
-    for day in range(1, HORIZON_DAYS + 1):
-        if day <= runway:
-            today *= math.exp(rate)
-        ahead += today
-    return game["visits"] + ahead
+    rate = steady_growth(record["daily_visits"])
+    rate = max(FASTEST_SHRINK, min(FASTEST_GROWTH, rate))
+    window = growth_window(record)
+    current = level
+    coming = 0.0
+    for day in range(1, LOOKAHEAD_DAYS + 1):
+        if day <= window:
+            current *= math.exp(rate)
+        coming += current
+    return record["visits"] + coming
 
 
-def week_is_dead(games):
-    """True when the snapshot looks like a week where nothing breaks out.
+def is_quiet_week(records):
+    """True when the snapshot looks like a week with no breakout in it.
 
-    Both platform-wide signs must agree: the platform as a whole is flat
-    or falling, and the middle eligible game is shrinking.  Either sign on
-    its own also shows up in quiet-but-live weeks, so one alone is not
-    enough to answer with an empty list.
+    Both platform-wide signs have to agree: the platform as a whole is
+    flat or falling, and the typical eligible game is shrinking. One
+    sign alone also turns up in quiet-but-live weeks, so a single sign
+    is never enough to answer with an empty list.
     """
-    if not games:
+    if not records:
         return True
-    earlier_week = sum(sum(game["daily_visits"][:7]) for game in games)
-    later_week = sum(sum(game["daily_visits"][7:]) for game in games)
+    earlier_week = sum(sum(record["daily_visits"][:7]) for record in records)
+    later_week = sum(sum(record["daily_visits"][7:]) for record in records)
     if earlier_week <= 0:
         return True
     drift = later_week / earlier_week
-    if drift >= DEAD_DRIFT:
+    if drift >= DEAD_WEEK_DRIFT:
         return False
-    eligible = [game for game in games if game["visits"] < ELIGIBLE_BELOW]
+    eligible = [record for record in records if record["visits"] < PICK_BELOW]
     if not eligible:
         return True
-    typical = middle([durable_rate(game["daily_visits"]) for game in eligible])
-    return typical < DEAD_MEDIAN_RATE
+    typical = median_of([steady_growth(record["daily_visits"]) for record in eligible])
+    return typical < DEAD_WEEK_TYPICAL_RATE
 
 
-def shortlist(snapshot):
+def rank_breakouts(snapshot):
     """The ranked shortlist for one snapshot, likeliest pick first."""
-    games = snapshot.get("games", [])
-    if week_is_dead(games):
+    records = snapshot.get("games", [])
+    if is_quiet_week(records):
         return []
-    candidates = []
-    for game in games:
-        if game["visits"] >= ELIGIBLE_BELOW:
+    picks = []
+    for record in records:
+        if record["visits"] >= PICK_BELOW:
             continue
-        total = forecast_total(game)
-        if total >= TARGET_VISITS:
-            # The floor travels with the pick: when two projections tie
-            # exactly, the one resting on the higher sustained daily
-            # level is the more reliable bet, so it ranks first.
-            candidates.append((total, floor_level(game), game["id"]))
+        total = projected_visits(record)
+        if total >= BREAKOUT_AT:
+            # The starting level travels with the pick: when two
+            # projections tie exactly, the one resting on the higher
+            # sustained daily level is the more reliable bet, so it
+            # ranks first.
+            picks.append((total, starting_level(record), record["id"]))
     # Strongest projection first; a tied projection goes to the higher
-    # floor, and the id breaks whatever tie is left so the order is fixed.
-    candidates.sort(key=lambda pick: (-pick[0], -pick[1], pick[2]))
-    return [game_id for _, _, game_id in candidates[:MAX_RANKED]]
+    # starting level, and the id breaks whatever tie is left so the
+    # order is fixed.
+    picks.sort(key=lambda pick: (-pick[0], -pick[1], pick[2]))
+    return [game_id for _, _, game_id in picks[:LIST_AT_MOST]]
 
 
-def input_dir():
+def find_input_dir():
     """Where the snapshots live.
 
     A directory given on the command line wins, then the
@@ -233,7 +249,7 @@ def input_dir():
     return "/input"
 
 
-def output_dir():
+def find_output_dir():
     """Where the answers go.
 
     A directory given as the second argument wins, then the
@@ -253,7 +269,7 @@ def output_dir():
     return "output"
 
 
-def case_files(directory):
+def list_cases(directory):
     """The snapshot files in a directory, as (case id, path) pairs."""
     found = []
     for name in sorted(os.listdir(directory)):
@@ -262,10 +278,10 @@ def case_files(directory):
     return found
 
 
-def main():
-    source = input_dir()
-    dest = output_dir()
-    cases = case_files(source)
+def run():
+    source = find_input_dir()
+    dest = find_output_dir()
+    cases = list_cases(source)
     if not cases and len(sys.argv) > 1 and os.path.isfile(sys.argv[1]):
         name = os.path.basename(sys.argv[1])
         case_id = name[:-3] if name.endswith(".in") else name
@@ -273,11 +289,11 @@ def main():
     for case_id, path in cases:
         with open(path, "r", encoding="utf-8") as handle:
             snapshot = json.load(handle)
-        answer = {"ranked": shortlist(snapshot)}
+        answer = {"ranked": rank_breakouts(snapshot)}
         out_path = os.path.join(dest, case_id + ".out")
         with open(out_path, "w", encoding="utf-8") as handle:
             handle.write(json.dumps(answer) + "\n")
 
 
 if __name__ == "__main__":
-    main()
+    run()
