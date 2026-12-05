@@ -27,9 +27,9 @@ whole is flat (the last seven days total under 1.08x the seven before them)
 and the middle eligible game is shrinking (its durable rate under -1% a
 day).  On a dead week the answer is the empty list.
 
-Everything is deterministic: no randomness, no clock, no network.  Ties
-break on the game id, so two runs of the same snapshot write the same
-bytes.
+Everything is deterministic: no randomness, no clock, no network.  A tied
+projection goes to the higher floor level, and the game id breaks whatever
+tie is left, so two runs of the same snapshot write the same bytes.
 """
 
 import json
@@ -126,10 +126,16 @@ def runway_days(game):
     the average session length.  A game nobody favorites and nobody stays
     in stalls after a few days; a well-liked, long-played game keeps
     climbing for up to a month.
+
+    The inputs are clamped to what they can mean: a favorites share
+    outside 0..1 or a negative session length can only come from a
+    malformed record, and neither may stretch or shrink the runway
+    past what real staying power allows.
     """
     total = max(1, game["visits"])
     liked = game.get("favorites", 0) / total
-    session = game.get("avg_session_min", 0.0)
+    liked = max(0.0, min(1.0, liked))
+    session = max(0.0, game.get("avg_session_min", 0.0))
     days = (
         RUNWAY_START
         + RUNWAY_PER_FAVORITE * (liked - FAVORITE_BASE)
@@ -195,10 +201,14 @@ def shortlist(snapshot):
             continue
         total = forecast_total(game)
         if total >= TARGET_VISITS:
-            candidates.append((total, game["id"]))
-    # Strongest projection first; the id breaks ties so the order is fixed.
-    candidates.sort(key=lambda pick: (-pick[0], pick[1]))
-    return [game_id for _, game_id in candidates[:MAX_RANKED]]
+            # The floor travels with the pick: when two projections tie
+            # exactly, the one resting on the higher sustained daily
+            # level is the more reliable bet, so it ranks first.
+            candidates.append((total, floor_level(game), game["id"]))
+    # Strongest projection first; a tied projection goes to the higher
+    # floor, and the id breaks whatever tie is left so the order is fixed.
+    candidates.sort(key=lambda pick: (-pick[0], -pick[1], pick[2]))
+    return [game_id for _, _, game_id in candidates[:MAX_RANKED]]
 
 
 def input_dir():
